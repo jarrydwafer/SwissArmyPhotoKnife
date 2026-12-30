@@ -9,6 +9,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         registerPlugin(ShellPlugin.class);
+        registerPlugin(MeterPlugin.class);
         super.onCreate(savedInstanceState);
 
         // The layout is fixed-size like a camera's controls. Without this the web view scales
