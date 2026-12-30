@@ -500,6 +500,7 @@ const VERSION = '0.6';
 const CAP = window.Capacitor;
 const NATIVE = !!(CAP && CAP.isNativePlatform && CAP.isNativePlatform());
 const Shell = NATIVE && CAP.Plugins ? CAP.Plugins.SapkShell : null;   // save file, share sheet, keep awake
+const MeterNative = NATIVE && CAP.Plugins ? CAP.Plugins.SapkMeter || null : null;   // RAW metering through Camera2
 const track = (name, props) => { try { if (window.plausible) window.plausible(name, props ? { props } : undefined); } catch {} };
 
 // Events that must not get lost. Film gets shot where there is no signal, and the Plausible script
@@ -627,7 +628,7 @@ const fracWord = f => {
    Config & persistence (this phone only)
    ================================================================ */
 const DEFAULTS = { N: 1.8, phoneEq: 23, format: '35', iso: 400, focal: 50, k: 1, C: 0, prefI: 6, pairLock: 'none', lockK: -8, deviceId: null, camChosen: false, camLabel: null, calAp: 18, calSh3: -21, calDev: 0,
-                   aeLive: null, notesOnCapture: true, saveLoc: true, lastFilmId: 'kodak-portra-400' };
+                   aeLive: null, calBySource: {}, rawKey: null, nativeCam: '0', notesOnCapture: true, saveLoc: true, lastFilmId: 'kodak-portra-400' };
 const store = {
   load() { try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; } },
   save() { try { localStorage.setItem(KEY, JSON.stringify({ cfg, cal })); } catch {} },
@@ -726,6 +727,7 @@ const st = {
   testing: false, collectors: [], aeCollectors: [], aeTimer: null, aePolling: false,
   aeLast: null, cameras: [], log: [], results: {}, crop: null,
   frames: 0, fps: 0, fpsT0: 0, lastUI: 0, wake: null,
+  source: MeterNative ? 'raw' : 'browser', nat: null, nativeFailed: false, natListening: false,
 };
 
 const video = $('#video');
@@ -764,6 +766,14 @@ function wantedCamera(cameras) {
 
 async function startCamera(deviceId, mayRedirect = true) {
   stopStream();
+  if (MeterNative && !st.nativeFailed) {
+    let opened = false;
+    try { await openNative(deviceId); opened = true; }
+    catch (e) { st.nativeFailed = true; stopStream(); logMsg('Native metering unavailable (' + (e.message || e) + '), using the browser camera'); }
+    if (opened) return finishStart();
+  }
+  st.source = 'browser';
+  syncSetup();
   // 30fps lets a locked exposure run to 1/30 s before ISO has to rise
   const v = { width: { ideal: 1280 }, height: { ideal: 960 }, aspectRatio: { ideal: 4 / 3 }, frameRate: { ideal: 30 } };
   if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = { ideal: 'environment' };
@@ -790,9 +800,13 @@ async function startCamera(deviceId, mayRedirect = true) {
   }
   cfg.deviceId = s.deviceId || null; store.save();
   logMsg(`Opened "${st.track.label}" ${s.width}×${s.height} @ ${s.frameRate || '?'}fps`);
+  return finishStart();
+}
+
+async function finishStart() {
   $('#startPane').hidden = true;
   const gen = ++st.gen;
-  loop(gen);
+  if (st.source !== 'raw') loop(gen);
   requestWake();
   track('Camera started');
   // Seed the lock from auto-exposure if the camera reports it, then lock.
@@ -812,6 +826,7 @@ async function startCamera(deviceId, mayRedirect = true) {
 function stopStream() {
   st.gen++;
   stopAEPoll();
+  if (st.nat) { MeterNative.stop().catch(() => {}); if (st.nat.bmp) st.nat.bmp.close(); st.nat = null; }
   if (st.stream) st.stream.getTracks().forEach(t => t.stop());
   st.stream = null; st.track = null; st.ic = null;
 }
@@ -839,6 +854,11 @@ function readCaps() {
 }
 
 async function listCameras() {
+  if (st.nat) {
+    st.cameras = st.nat.cams.map(c => ({ kind: 'videoinput', deviceId: c.id, label: c.name }));
+    $('#selCam').innerHTML = st.cameras.map(d => `<option value="${esc(d.deviceId)}"${d.deviceId === st.nat.cam.id ? ' selected' : ''}>${esc(d.label)}</option>`).join('');
+    return;
+  }
   try {
     const devs = await navigator.mediaDevices.enumerateDevices();
     st.cameras = devs.filter(d => d.kind === 'videoinput');
@@ -849,8 +869,128 @@ async function listCameras() {
     `<option value="${esc(d.deviceId)}"${d.deviceId === cur ? ' selected' : ''}>${esc(d.label || 'Camera ' + (i + 1))}</option>`).join('');
 }
 
+/* Native metering ------------------------------------------------- */
+// In the app, light is measured from RAW frames by the SapkMeter plugin. It is presented to the
+// rest of the page in the shape of a camera track, so exposure control and the tests work unchanged.
+const phone = () => st.nat ? { N: st.nat.N, phoneEq: st.nat.eq } : cfg;
+// Calibration belongs to one phone camera and one way of measuring: browser values never reach RAW readings.
+function calib() {
+  if (st.source !== 'raw') return cfg;
+  if (!cfg.rawKey) return { k: 1, C: 0 };
+  return cfg.calBySource[cfg.rawKey] || (cfg.calBySource[cfg.rawKey] = { k: 1, C: 0 });
+}
+const calKey = () => st.source === 'raw' ? cfg.rawKey || 'raw' : 'browser';
+const calPoints = () => cal.filter(p => (p.source || 'browser') === calKey());
+function syncSetup() {
+  const p = phone(), c = calib(), locked = !!st.nat;
+  $('#inN').value = p.N; $('#inEq').value = Math.round(p.phoneEq * 10) / 10;
+  $('#inN').disabled = locked; $('#inEq').disabled = locked;
+  $('#inK').value = c.k; $('#inC').value = c.C;
+  renderCal(); renderVerdict();
+}
+
+function nativeTrack(cam) {
+  return {
+    label: cam.name, readyState: 'live', kind: 'video',
+    getSettings: () => ({ deviceId: cam.id, width: cam.rawW, height: cam.rawH, frameRate: 30,
+      exposureMode: st.mode === 'locked' ? 'manual' : 'continuous',
+      ...(st.cur.t ? { exposureTime: st.cur.t * 1e4 } : {}), ...(st.cur.S ? { iso: st.cur.S } : {}) }),
+    getCapabilities: () => ({ exposureMode: ['manual', 'continuous'],
+      exposureTime: { min: cam.tMin * 1e4, max: cam.tMax * 1e4, step: 0 }, iso: { min: cam.isoMin, max: cam.isoMax, step: 1 } }),
+    applyConstraints: async ({ advanced: [c] }) => {
+      if (c.exposureMode === 'continuous') return MeterNative.setAuto();
+      const t = c.exposureTime / 1e4, S = c.iso;
+      await MeterNative.setExposure({ t, S });
+      await new Promise(done => {
+        const n = st.nat; if (!n) return done();
+        n.want = { t, S, done };
+        setTimeout(() => { if (st.nat === n && n.want && n.want.done === done) n.want = null; done(); }, 1500);
+      });
+    },
+  };
+}
+
+async function openNative(wanted) {
+  if (!st.natListening) {
+    st.natListening = true;
+    MeterNative.addListener('reading', onNativeReading);
+    MeterNative.addListener('frame', onNativeFrame);
+    MeterNative.addListener('error', e => { logMsg('Camera: ' + e.message); st.ly = null; st.cur = { t: null, S: null }; renderUI(true); });
+  }
+  const { model, cameras } = await MeterNative.listCameras();
+  const cams = cameras.filter(c => c.manual && c.raw);
+  const cam = cams.find(c => c.id === wanted) || cams.find(c => c.id === cfg.nativeCam) || cams[0];
+  if (!cam) throw new Error('no camera with manual exposure and RAW');
+  st.source = 'raw';
+  cfg.nativeCam = cam.id;
+  cfg.rawKey = `${model}/${cam.id}/raw`;
+  st.nat = { model, cam, cams, N: cam.N, eq: cam.focal * PHONE_LONG / Math.max(cam.sensorW, cam.sensorH),
+             cropId: 0, cropKey: '', norm: null, last: null, want: null, bmp: null, decoding: false };
+  syncNativeCrop();
+  try { await MeterNative.start({ cameraId: cam.id, crop: { id: st.nat.cropId, ...st.nat.norm } }); }
+  catch (e) { st.nat = null; throw e; }
+  st.track = nativeTrack(cam);
+  st.lockOK = null; st.ineffective = 0; st.lastRange = null; st.limit = null; st.ly = null;
+  readCaps();
+  await listCameras();
+  store.save();
+  syncSetup();
+  logMsg(`Opened "${cam.name}" with RAW metering, ${cam.rawW}×${cam.rawH}`);
+}
+
+// The lens crop as the plugin needs it. A new crop gets a new id, and older readings are ignored.
+function syncNativeCrop() {
+  const n = st.nat, a = Math.max(n.cam.rawW, n.cam.rawH), b = Math.min(n.cam.rawW, n.cam.rawH);
+  const [vw, vh] = window.innerHeight >= window.innerWidth ? [b, a] : [a, b];
+  const c = Meter.crop(vw, vh, n.eq, cfg.focal, FORMATS[cfg.format] || FORMATS['35']);
+  st.crop = c;
+  const norm = { x: c.x / vw, y: c.y / vh, w: c.w / vw, h: c.h / vh };
+  const key = [norm.x, norm.y, norm.w, norm.h].map(v => v.toFixed(5)).join();
+  if (key === n.cropKey) return;
+  n.cropKey = key; n.norm = norm; n.cropId++; st.ly = null;
+  if (st.track) MeterNative.setCrop({ id: n.cropId, ...norm }).catch(() => {});
+}
+
+function onNativeReading(r) {
+  const n = st.nat;
+  if (!n || !st.track) return;
+  syncNativeCrop();
+  if (r.cropId !== n.cropId || !(r.t > 0) || !(r.S > 0)) return;
+  n.last = r;
+  n.N = Math.round(r.N * 100) / 100 || n.N;
+  st.cur = { t: r.t, S: r.S };
+  if (n.want && Math.abs(log2(r.t / n.want.t)) < 0.05 && Math.abs(log2(r.S / n.want.S)) < 0.05) { const w = n.want; n.want = null; w.done(); }
+  const cell = c => ({ lin: c.Y, code: c.Y, clip: c.clip, n: c.n });
+  handleStats({ all: { lin: r.Y, code: r.Y, clip: r.clip, n: r.cells.reduce((a, c) => a + c.n, 0) }, cells: r.cells.map(cell) });
+}
+
+async function onNativeFrame(f) {
+  const n = st.nat;
+  if (!n || n.decoding || f.cropId !== n.cropId) return;
+  n.decoding = true;
+  try {
+    const text = atob(f.jpeg), bytes = new Uint8Array(text.length);
+    for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+    const bmp = await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+    if (st.nat !== n) { bmp.close(); return; }
+    if (n.bmp) n.bmp.close();
+    n.bmp = bmp;
+    drawView(st.crop);
+    st.frames++;
+    const now = performance.now();
+    if (now - st.fpsT0 > 1000) { st.fps = st.frames * 1000 / (now - st.fpsT0); st.frames = 0; st.fpsT0 = now; }
+  } catch (e) { logMsg('Preview frame failed: ' + e.message); }
+  finally { n.decoding = false; }
+}
+
+// What to draw from: the newest native frame (already cropped) or the video with the crop applied.
+function frameSource(crop) {
+  if (st.nat) return st.nat.bmp ? { img: st.nat.bmp, x: 0, y: 0, w: st.nat.bmp.width, h: st.nat.bmp.height } : null;
+  return { img: video, x: crop.x, y: crop.y, w: crop.w, h: crop.h };
+}
+
 /* Exposure control ------------------------------------------------ */
-function tMaxPreview() { return Math.min(st.caps.tMax, 1 / Math.max(15, st.caps.frameRate || 30)); }
+function tMaxPreview() { return st.source === 'raw' ? st.caps.tMax : Math.min(st.caps.tMax, 1 / Math.max(15, st.caps.frameRate || 30)); }
 function isoRange() {
   const c = st.caps;
   const f = c.fixedIso || st.cur.S || 100;
@@ -894,7 +1034,7 @@ async function applyExposure(t, iso) {
     logMsg(`Asked ${fmtT(t100 / 1e4)} ISO ${Math.round(set.iso ?? s)}, camera reports ${fmtT(at)} ISO ${Math.round(aS)}`);
   }
   st.cur = { t: at, S: aS };
-  st.settleUntil = performance.now() + 450;
+  st.settleUntil = performance.now() + (st.source === 'raw' ? 0 : 450);   // RAW readings wait for the new values instead
   st.ly = null;
   st.applying = false;
   return true;
@@ -959,7 +1099,7 @@ function processFrame() {
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw || !vh) return;
   const fmt = FORMATS[cfg.format] || FORMATS['35'];
-  const crop = Meter.crop(vw, vh, cfg.phoneEq, cfg.focal, fmt);
+  const crop = Meter.crop(vw, vh, phone().phoneEq, cfg.focal, fmt);
   st.crop = crop;
   drawView(crop);
   const stats = sample(crop);
@@ -983,9 +1123,12 @@ function drawView(crop) {
     view.style.width = Math.round(w) + 'px'; view.style.height = Math.round(h) + 'px';
   }
   const W = view.width, H = view.height;
-  vctx.filter = 'grayscale(1)';
-  vctx.drawImage(video, crop.x, crop.y, crop.w, crop.h, 0, 0, W, H);
-  vctx.filter = 'none';
+  const src = frameSource(crop);
+  if (src) {
+    vctx.filter = 'grayscale(1)';
+    vctx.drawImage(src.img, src.x, src.y, src.w, src.h, 0, 0, W, H);
+    vctx.filter = 'none';
+  }
   vctx.strokeStyle = 'rgba(255,255,255,.5)';
   vctx.lineWidth = Math.max(1, dpr);
   vctx.beginPath();
@@ -1064,16 +1207,17 @@ function checkLockEffect(region) {
 // Null metering: keep nudging the locked exposure until the metered area sits
 // within ±0.5 stop of mid-grey. The reading then comes almost entirely from the
 // shutter and ISO the camera reports, and the phone's tone curve barely matters.
-const NULL_WINDOW = 0.5;
+// RAW data is linear, so it only has to stay clear of clipping and noise.
+const NULL_WINDOW = 0.5, RAW_WINDOW = 1.5;
 function maybeRange(region) {
   if (st.applying) return;
   const clipped = region.clip > 0.02;
   const dev = log2(Math.max(region.lin, 1e-5) / 0.18);
-  if (!clipped && Math.abs(dev) <= NULL_WINDOW) { st.outCount = 0; st.limit = null; return; }
+  if (!clipped && Math.abs(dev) <= (st.source === 'raw' ? RAW_WINDOW : NULL_WINDOW)) { st.outCount = 0; st.limit = null; return; }
   const bright = clipped || dev > 0;
   if (++st.outCount < 4) return;
   st.outCount = 0;
-  let d = -dev / Math.max(1, cfg.k);   // damped if the response is steeper than linear
+  let d = -dev / Math.max(1, calib().k);   // damped if the response is steeper than linear
   if (clipped) d = Math.min(d, region.clip > 0.5 ? -5 : region.clip > 0.25 ? -3 : -1.5);
   d = clamp(d, -5, 5);
   const B0 = log2(st.cur.t * st.cur.S);
@@ -1088,11 +1232,11 @@ function maybeRange(region) {
 /* ================================================================
    Readout
    ================================================================ */
-function currentEV(C = cfg.C) {
+function currentEV(C = calib().C) {
   const { t, S } = st.cur;
   if (st.ly == null || !t || !S) return null;
-  if (st.mode === 'auto' && cfg.aeLive === false) return null;   // test 3 found the values are stale
-  return Meter.ev100({ N: cfg.N, t, S, Y: 2 ** st.ly, k: cfg.k, C });
+  if (st.mode === 'auto' && st.source !== 'raw' && cfg.aeLive === false) return null;   // test 3 found the values are stale
+  return Meter.ev100({ N: phone().N, t, S, Y: 2 ** st.ly, k: calib().k, C });
 }
 
 // Shutter for full-stop aperture i (N = √2^i) at a given EV
@@ -1123,7 +1267,7 @@ function renderUI(force) {
   let warn = null;
   if (st.mode === 'locked' && st.lockOK === false) warn = 'Lock ignored';
   else if (st.limit) warn = st.limit;
-  else if (st.mode === 'auto' && st.track && (cfg.aeLive === false || (!st.cur.t && performance.now() > st.settleUntil + 1500))) warn = 'No AE values';
+  else if (st.mode === 'auto' && st.track && ((st.source !== 'raw' && cfg.aeLive === false) || (!st.cur.t && performance.now() > st.settleUntil + 1500))) warn = 'No AE values';
   else if (st.region && st.region.clip > 0.05) warn = 'Clipping';
   $('#chipWarn').hidden = !warn; if (warn) $('#chipWarn').textContent = warn;
   $('#chipWide').hidden = !(st.crop && st.crop.wide);
@@ -1151,7 +1295,7 @@ function renderBars() {
   $('#btnRolls').textContent = r ? 'Change roll' : lb.rolls.some(x => x.status === 'loaded') ? 'Pick a roll' : 'Load a roll';
   $('#finder').classList.toggle('idle', !$('#startPane').hidden);
   $('#phoneCam').textContent = st.track
-    ? `Phone: ${st.track.label || 'unnamed'} · f/${cfg.N}, ${cfg.phoneEq}mm`
+    ? `Phone: ${st.track.label || 'unnamed'} · f/${phone().N}, ${phone().phoneEq}mm`
     : 'Phone camera off';
   const on = !!st.track;
   $('#btnCam').setAttribute('aria-pressed', on);
@@ -1289,7 +1433,7 @@ function renderFormula() {
   const el = $('#formula');
   if (st.ly == null || !t || !S) { el.textContent = st.mode === 'auto' && st.track && !t ? 'The camera is not reporting the auto-exposure\nshutter/ISO, so no reading is possible\nin Auto. Try Locked.' : 'Waiting for a reading…'; return; }
   const Y = 2 ** st.ly;
-  const T = Meter.terms({ N: cfg.N, t, S, Y, k: cfg.k, C: cfg.C });
+  const T = Meter.terms({ N: phone().N, t, S, Y, k: calib().k, C: calib().C });
   const ev = T.a + T.b + T.c + T.C;
   const evIso = Meter.evAtIso(ev, cfg.iso);
   const r = st.region || {};
@@ -1298,8 +1442,8 @@ function renderFormula() {
 `EV100 = log2(N²/t) − log2(S/100)
         + log2(Y/0.18)/k + C
 
-N = ${cfg.N}   t = ${fmtT(t)} s   S = ${Math.round(S)}
-Y = ${Y.toFixed(4)}   k = ${cfg.k}   C = ${sgn(cfg.C, 1)}
+N = ${phone().N}   t = ${fmtT(t)} s   S = ${Math.round(S)}
+Y = ${Y.toFixed(4)}   k = ${calib().k}   C = ${sgn(calib().C, 1)}
 ${st.mode === 'locked' ? 'locked exposure' : 'auto exposure (reported)'} · ${st.spot == null ? 'average' : 'spot'}
 area ${(st.crop ? st.crop.frac * 100 : 0).toFixed(0)}% of phone frame · clip ${((r.clip || 0) * 100).toFixed(1)}%
 
@@ -1347,13 +1491,43 @@ function fitSweep(pts, lo = 0.003, hi = 1) {
 // Null metering only reads near mid-grey, so judge the response there when we can
 const MID_LO = 0.05, MID_HI = 0.5;
 const judged = (all, mid) => (mid && mid.n >= 3 ? mid : all);
-function sweepVerdict(f) {
+function sweepVerdict(f, raw = st.source === 'raw') {
   if (!f) return { cls: 'idle', txt: 'Not run' };
   if (f.n < 3) return { cls: 'warn', txt: 'Too few usable steps' };
   if (f.span < 0.5) return { cls: 'bad', txt: 'Settings not reported' };
   if (f.slope < 0.3) return { cls: 'bad', txt: 'Ignored' };
+  if (raw) {   // native pass mark: 1.00 ± 0.05 across five stops
+    if (f.span < 4.9) return { cls: 'warn', txt: 'Range too short' };
+    return f.slope >= 0.95 && f.slope <= 1.05 && f.r2 >= 0.995 ? { cls: 'ok', txt: 'Linear' } : { cls: 'warn', txt: 'Non-linear' };
+  }
   if (f.slope >= 0.85 && f.slope <= 1.15 && f.r2 > 0.97) return { cls: 'ok', txt: 'Linear' };
   return { cls: 'warn', txt: 'Non-linear' };
+}
+
+// Six steps over five stops: brightest near Y = 0.6, darkest near 0.02.
+async function nativeSweep(m0, status) {
+  const c = st.caps, steps = [-3, -2, -1, 0, 1, 2];
+  const B = log2(st.cur.t * st.cur.S) + log2(0.15 / Math.max(m0.lin, 1e-4));
+  const run = async (label, set) => {
+    const pts = [];
+    for (const d of steps) {
+      status.textContent = label(d);
+      const [t, S] = set(d);
+      await applyExposure(t, S);
+      const m = await measure(16, 8000);
+      pts.push({ d, t: m.t, S: m.S, lin: m.lin, code: m.code, clip: m.clip });
+    }
+    return pts;
+  };
+  const t0 = clamp(2 ** B / 100, c.tMin * 8, c.tMax / 4), S0 = clamp(2 ** B / t0, c.isoMin, c.isoMax);
+  const time = await run(d => `Shutter ${d > 0 ? '+' : ''}${d} stops…`, d => [t0 * 2 ** d, S0]);
+  const S1 = 800, t1 = clamp(2 ** B / S1, c.tMin, c.tMax);
+  const iso = await run(d => `ISO ${S1 * 2 ** d}…`, d => [t1, S1 * 2 ** d]);
+  const R = st.results.sweep = { at: new Date().toISOString(), source: 'raw', camera: st.nat.cam.id, time, iso,
+    fitTime: fitSweep(time, 0.005, 0.95), fitIso: fitSweep(iso, 0.005, 0.95), fitTimeMid: null, fitIsoMid: null };
+  st.lockOK = true;
+  status.textContent = 'Done.';
+  logMsg(`RAW sweep: shutter slope ${R.fitTime.slope ?? '—'} over ${R.fitTime.span ?? '—'} stops, ISO slope ${R.fitIso.slope ?? '—'} over ${R.fitIso.span ?? '—'} stops`);
 }
 
 async function runSweep() {
@@ -1368,6 +1542,7 @@ async function runSweep() {
     await sleep(1500);
     st.testing = true;
     const m0 = await measure(8);
+    if (st.source === 'raw') { await nativeSweep(m0, status); return; }
     const c = st.caps;
     const [Smin, Smax] = isoRange();
     const tMaxP = tMaxPreview();
@@ -1436,13 +1611,18 @@ function renderSweep() {
     all.slope != null ? `<dt>Slope, whole range</dt><dd>${all.slope} · R² ${all.r2}</dd>` : ''}</dl>`;
   out.innerHTML = line('Shutter', r.fitTime, r.fitTimeMid, vT) + tbl(r.time, 'Stop') + line('ISO', r.fitIso, r.fitIsoMid, vS) + tbl(r.iso, 'Stop');
   const k = fT.slope;
-  $('#btnUseK').hidden = !(k && vT.cls === 'warn' && k > 0.5 && k < 1.6);
+  $('#btnUseK').hidden = !(r.source !== 'raw' && k && vT.cls === 'warn' && k > 0.5 && k < 1.6);
   const b2 = $('#b2'); b2.className = 'badge ' + vT.cls; b2.textContent = vT.cls === 'ok' ? 'Works' : vT.txt;
 }
 
 async function runAE() {
   if (st.testing) return;
   const status = $('#aeStatus');
+  if (st.source === 'raw') {
+    status.textContent = 'Not needed here: every reading carries the shutter and ISO of its own frame.';
+    const b = $('#b3'); b.className = 'badge ok'; b.textContent = 'Not needed';
+    return;
+  }
   const btns = ['#btnSweep', '#btnAE', '#btnScan', '#btnCalRec'].map(s => $(s));
   btns.forEach(b => b.disabled = true);
   const prev = st.mode;
@@ -1506,9 +1686,11 @@ async function scanCameras() {
   const status = $('#scanStatus');
   const prev = safeSettings().deviceId;
   const btn = $('#btnScan'); btn.disabled = true;
-  const list = st.cameras.slice();
-  stopStream();
-  const out = [];
+  const nat = st.nat;
+  const list = nat ? [] : st.cameras.slice();
+  if (!nat) stopStream();
+  const out = nat ? nat.cams.map(c => ({ label: c.name, facing: c.facing, size: `${c.rawW}×${c.rawH}`, exposureMode: ['manual', 'continuous'],
+    exposureTime: { min: c.tMin * 1e4, max: c.tMax * 1e4 }, iso: { min: c.isoMin, max: c.isoMax } })) : [];
   for (let i = 0; i < list.length; i++) {
     const d = list[i];
     status.textContent = `Opening ${i + 1} of ${list.length}…`;
@@ -1527,7 +1709,7 @@ async function scanCameras() {
   st.results.scan = out;
   status.textContent = `Scanned ${out.length} camera${out.length === 1 ? '' : 's'}.`;
   $('#scanOut').innerHTML = `<table><tr><th>Camera</th><th>Manual</th><th>Shutter range</th><th>ISO</th></tr>${out.map(o => `<tr><td>${esc(o.label || '?')}</td><td>${o.error ? esc(o.error) : (o.exposureMode && o.exposureMode.includes('manual') ? 'yes' : 'no')}</td><td>${o.exposureTime ? fmtT(Math.max(o.exposureTime.min, .01) / 1e4) + '–' + fmtT(o.exposureTime.max / 1e4) : '—'}</td><td>${o.iso ? o.iso.min + '–' + o.iso.max : '—'}</td></tr>`).join('')}</table>`;
-  await startCamera(prev);
+  if (!nat) await startCamera(prev);
   btn.disabled = false;
 }
 
@@ -1552,17 +1734,18 @@ function renderCaps() {
 
 /* Calibration ----------------------------------------------------- */
 function calSummary() {
-  if (!cal.length) return null;
-  const offs = cal.map(p => p.offset);
+  const pts = calPoints();
+  if (!pts.length) return null;
+  const offs = pts.map(p => p.offset);
   const mean = avg(offs);
   const sd = Math.sqrt(avg(offs.map(o => (o - mean) ** 2)));
   let trend = null, scale = null;
-  const evs = cal.map(p => p.evRef);
-  if (cal.length >= 3 && Math.max(...evs) - Math.min(...evs) >= 3) {
+  const evs = pts.map(p => p.evRef);
+  if (pts.length >= 3 && Math.max(...evs) - Math.min(...evs) >= 3) {
     trend = +linfit(evs, offs).slope.toFixed(3);
-    scale = +linfit(evs, cal.map(p => p.evRaw)).slope.toFixed(3);   // phone EV per true EV (1 = ideal)
+    scale = +linfit(evs, pts.map(p => p.evRaw)).slope.toFixed(3);   // phone EV per true EV (1 = ideal)
   }
-  return { n: cal.length, mean: +mean.toFixed(2), sd: +sd.toFixed(2), trendPerEV: trend, phoneEVperEV: scale };
+  return { n: pts.length, mean: +mean.toFixed(2), sd: +sd.toFixed(2), trendPerEV: trend, phoneEVperEV: scale };
 }
 async function recordCal() {
   const status = $('#calStatus');
@@ -1572,14 +1755,14 @@ async function recordCal() {
   try {
     const m = await measure(12);
     if (m.clip > 0.2) { status.textContent = 'Too much clipping — find an evenly lit surface.'; return; }
-    const evRaw = Meter.ev100({ N: cfg.N, t: m.t, S: m.S, Y: m.lin, k: cfg.k, C: 0 });
+    const evRaw = Meter.ev100({ N: phone().N, t: m.t, S: m.S, Y: m.lin, k: calib().k, C: 0 });
     const N = 2 ** (cfg.calAp / 6), t = 2 ** (cfg.calSh3 / 3);
     // Meter showing +0.7 means these settings give 0.7 stop more light than it
     // recommends, so the scene it measured is 0.7 EV brighter than the settings.
     const evRef = Meter.ev100FromSettings(N, t, cfg.iso) + cfg.calDev;
-    cal.push({ evRef: +evRef.toFixed(2), evRaw: +evRaw.toFixed(2), offset: +(evRef - evRaw).toFixed(2),
+    cal.push({ source: calKey(), evRef: +evRef.toFixed(2), evRaw: +evRaw.toFixed(2), offset: +(evRef - evRaw).toFixed(2),
       iso: cfg.iso, aperture: 'f/' + AP_THIRDS[cfg.calAp], shutter: SHUTTERS.find(s => s[0] === cfg.calSh3)[1], meterShows: +cfg.calDev.toFixed(2),
-      focal: cfg.focal, format: cfg.format, mode: st.mode, spot: st.spot != null, t: m.t, S: m.S, Y: +m.lin.toFixed(5), k: cfg.k, at: new Date().toISOString() });
+      focal: cfg.focal, format: cfg.format, mode: st.mode, spot: st.spot != null, t: m.t, S: m.S, Y: +m.lin.toFixed(5), k: calib().k, at: new Date().toISOString() });
     store.save();
     status.textContent = `Recorded: camera EV₁₀₀ ${evRef.toFixed(1)}, phone ${evRaw.toFixed(1)}, offset ${sgn(evRef - evRaw, 1)}.`;
   } catch (e) { status.textContent = 'Failed: ' + e.message; }
@@ -1590,7 +1773,7 @@ function renderCal() {
   $('#btnCalApply').hidden = !s; $('#btnCalClear').hidden = !s;
   const b = $('#b4');
   if (!s) { $('#calOut').innerHTML = ''; b.className = 'badge idle'; b.textContent = 'No points'; return; }
-  const sorted = cal.map((p, i) => ({ ...p, i })).sort((a, b) => a.evRef - b.evRef);
+  const sorted = cal.map((p, i) => ({ ...p, i })).filter(p => (p.source || 'browser') === calKey()).sort((a, b) => a.evRef - b.evRef);
   $('#calOut').innerHTML = `<table><tr><th>Camera</th><th>EV₁₀₀</th><th>Phone</th><th>Offset</th><th></th></tr>${
     sorted.map(p => `<tr><td>${p.aperture} ${p.shutter}${p.meterShows ? ' (' + fmtDev(p.meterShows) + ')' : ''} · ${p.iso}</td><td>${p.evRef.toFixed(1)}</td><td>${p.evRaw.toFixed(1)}</td><td>${sgn(p.offset, 1)}</td><td><button class="x" data-del="${p.i}" aria-label="Delete point">×</button></td></tr>`).join('')
   }</table><dl class="kv"><dt>Average offset</dt><dd>${sgn(s.mean, 2)} stops</dd><dt>Spread (SD)</dt><dd>${s.sd} stops</dd>${
@@ -1830,7 +2013,7 @@ function initControls() {
   $('#btnUseK').addEventListener('click', () => {
     const R = st.results.sweep; if (!R) return;
     const k = judged(R.fitTime, R.fitTimeMid).slope; if (!k) return;
-    cfg.k = +k.toFixed(2); $('#inK').value = cfg.k; store.save(); $('#btnUseK').hidden = true; renderUI(true);
+    calib().k = +k.toFixed(2); $('#inK').value = calib().k; store.save(); $('#btnUseK').hidden = true; renderUI(true);
   });
   $('#btnShare').addEventListener('click', () => reportAction('share'));
   $('#btnCopy').addEventListener('click', () => reportAction('copy'));
@@ -1846,12 +2029,12 @@ function initControls() {
   $('#btnCalRec').addEventListener('click', recordCal);
   $('#btnCalApply').addEventListener('click', () => {
     const s = calSummary(); if (!s) return;
-    cfg.C = s.mean; $('#inC').value = cfg.C; store.save(); renderUI(true);
-    $('#calStatus').textContent = `Offset C set to ${sgn(cfg.C, 2)} stops.`;
+    calib().C = s.mean; $('#inC').value = calib().C; store.save(); renderUI(true);
+    $('#calStatus').textContent = `Offset C set to ${sgn(calib().C, 2)} stops.`;
   });
   $('#btnCalClear').addEventListener('click', () => {
     if (!confirm('Delete all calibration points?')) return;
-    cal = []; store.save(); renderCal(); renderVerdict();
+    cal = cal.filter(p => (p.source || 'browser') !== calKey()); store.save(); renderCal(); renderVerdict();
   });
   $('#calOut').addEventListener('click', e => {
     const b = e.target.closest('[data-del]'); if (!b) return;
@@ -1865,19 +2048,19 @@ function initControls() {
     cfg.camLabel = e.target.selectedOptions[0].textContent;
     try { await startCamera(e.target.value); } catch (err) { logMsg('Switch failed: ' + err.name); }
   });
-  const num = (id, key, lo, hi) => {
-    const el = $(id); el.value = cfg[key];
+  const num = (id, key, lo, hi, target = () => cfg) => {
+    const el = $(id); el.value = target()[key];
     el.addEventListener('change', () => {
-      const v = parseFloat(el.value);
-      if (isFinite(v)) { cfg[key] = clamp(v, lo, hi); el.value = cfg[key]; st.ly = key === 'phoneEq' ? null : st.ly; saveSoon(); renderUI(true); }
-      else el.value = cfg[key];
+      const v = parseFloat(el.value), o = target();
+      if (isFinite(v)) { o[key] = clamp(v, lo, hi); el.value = o[key]; st.ly = key === 'phoneEq' ? null : st.ly; saveSoon(); renderUI(true); }
+      else el.value = o[key];
     });
   };
-  num('#inN', 'N', 0.8, 8); num('#inEq', 'phoneEq', 10, 120); num('#inK', 'k', 0.3, 2); num('#inC', 'C', -6, 6);
+  num('#inN', 'N', 0.8, 8); num('#inEq', 'phoneEq', 10, 120); num('#inK', 'k', 0.3, 2, calib); num('#inC', 'C', -6, 6, calib);
   $('#btnResetCfg').addEventListener('click', () => {
-    Object.assign(cfg, { N: DEFAULTS.N, phoneEq: DEFAULTS.phoneEq, k: DEFAULTS.k, C: DEFAULTS.C });
-    ['N', 'phoneEq', 'k', 'C'].forEach(k => { $({ N: '#inN', phoneEq: '#inEq', k: '#inK', C: '#inC' }[k]).value = cfg[k]; });
-    store.save(); renderUI(true);
+    Object.assign(cfg, { N: DEFAULTS.N, phoneEq: DEFAULTS.phoneEq });
+    Object.assign(calib(), { k: DEFAULTS.k, C: DEFAULTS.C });
+    syncSetup(); store.save(); renderUI(true);
   });
 
   calIsoNote();
@@ -1894,6 +2077,7 @@ async function startFromUI() {
   const msg = $('#startMsg');
   msg.classList.remove('err');
   $('#startPane').hidden = false;
+  st.nativeFailed = false;
   if (!window.isSecureContext) { msg.textContent = 'This page has to be opened over HTTPS to use the camera.'; msg.classList.add('err'); return; }
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg.textContent = 'This browser has no camera access for web pages.'; msg.classList.add('err'); return; }
   $('#btnStart').disabled = true; $('#btnCam').disabled = true;
@@ -1987,6 +2171,18 @@ function defaultLens(roll) {
   return cam.lenses.find(l => last && l.id === last.lensId) || cam.lenses[0];
 }
 
+// How this reading was measured, so old shots can be recalculated
+function meteringDetails() {
+  const clip = st.region ? +st.region.clip.toFixed(4) : null, n = st.nat;
+  if (!n) {
+    const c = st.crop, vw = video.videoWidth, vh = video.videoHeight;
+    return { source: 'browser', camera: st.track ? st.track.label : null, clip,
+      crop: c && vw && vh ? { x: c.x / vw, y: c.y / vh, w: c.w / vw, h: c.h / vh } : null };
+  }
+  const r = n.last || {};
+  return { source: 'raw', camera: n.cam.id, physicalId: r.physicalId || null, crop: n.norm, clip, black: r.black ?? null, shadingApplied: r.shadingApplied || null };
+}
+
 function captureShot() {
   const ev = st.hold ? st.heldEV : currentEV();
   if (!st.track || ev == null) { explain('No reading yet', 'Wait for the EV number to appear, then capture.'); return; }
@@ -1998,7 +2194,8 @@ function captureShot() {
     const w = c.w >= c.h ? L : Math.round(L * c.w / c.h), h = c.h >= c.w ? L : Math.round(L * c.h / c.w);
     const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
     const x = cv.getContext('2d'); x.filter = 'grayscale(1)';
-    x.drawImage(video, c.x, c.y, c.w, c.h, 0, 0, w, h);
+    const src = frameSource(c);
+    x.drawImage(src.img, src.x, src.y, src.w, src.h, 0, 0, w, h);
     img = cv.toDataURL('image/jpeg', 0.72);
   } catch {}
   const roll = activeRoll();
@@ -2010,7 +2207,7 @@ function captureShot() {
     ev100: +ev.toFixed(2), evIso: +evIso.toFixed(2), aperture: cp.apLabel, shutter: cp.shLabel, pairLock: cp.lock,
     used: { apI: cp.apI3, shK3: cp.shK3 }, notes: '', location: null,
     held: st.hold, mode: st.mode, spot: st.spot != null,
-    phone: { t: st.cur.t, S: st.cur.S, Y: st.ly != null ? +(2 ** st.ly).toFixed(4) : null, N: cfg.N, k: cfg.k, C: cfg.C },
+    phone: { t: st.cur.t, S: st.cur.S, Y: st.ly != null ? +(2 ** st.ly).toFixed(4) : null, N: phone().N, k: calib().k, C: calib().C, ...meteringDetails() },
   };
   shots.unshift(shot);
   persistShot(shot).then(stored => { if (stored) trackReliably('Shot saved', { roll: roll ? 'yes' : 'no', taken: takenHour(shot.at) }); });
@@ -2502,7 +2699,8 @@ async function requestWake() {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   sendStats();
-  if (st.stream) requestWake();
+  if (st.stream || st.nat) requestWake();
+  if (st.nat) st.ly = null;   // the camera reopens by itself; start the reading afresh
   if (st.track && st.track.readyState === 'ended') startCamera(cfg.deviceId).catch(e => logMsg('Restart failed: ' + e.name));
 });
 
